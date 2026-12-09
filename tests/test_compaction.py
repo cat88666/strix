@@ -351,3 +351,45 @@ async def test_maybe_compact_skips_when_no_room_to_summarise(
     assert await compaction.maybe_compact(session, model="m", force=True) is False
     assert not captured
     assert await session.get_items() == before
+
+
+@pytest.mark.asyncio
+async def test_forced_compaction_clips_oversized_tail_outputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_budget(monkeypatch, keep_tokens=30, window=4_000)
+    _patch_summary(monkeypatch, "S")
+    items = [*_turns(8), _user("go"), _call("big"), _output("big", "z" * 5_000)]
+    session = FakeSession(items)
+
+    assert (
+        await compaction.maybe_compact(
+            session, model="m", force=True, keep_tokens=100_000, clip_output_chars=200
+        )
+        is True
+    )
+    outputs = [i["output"] for i in await session.get_items() if compaction._is_tool_output(i)]
+    assert outputs
+    assert all(len(o) <= 200 + len(compaction._CLIPPED_MARKER) for o in outputs)
+
+
+@pytest.mark.asyncio
+async def test_clip_without_head_still_rewrites(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_budget(monkeypatch, keep_tokens=30, window=4_000)
+    items = [
+        _user("a"),
+        _call("x"),
+        _output("x", "q" * 5_000),
+        _assistant("b"),
+        _user("c"),
+        _assistant("d"),
+    ]
+    session = FakeSession(items)
+
+    assert (
+        await compaction.maybe_compact(
+            session, model="m", force=True, keep_tokens=100_000, clip_output_chars=100
+        )
+        is True
+    )
+    assert len(await session.get_items()) == len(items)

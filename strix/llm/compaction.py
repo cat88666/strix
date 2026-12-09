@@ -344,6 +344,25 @@ async def _summarize(
     return content
 
 
+_CLIPPED_MARKER = "\n[... output clipped to fit the context window ...]"
+
+
+def _clip_tool_outputs(items: list[Any], max_chars: int) -> list[Any]:
+    """Copy of ``items`` with oversized string tool outputs head-clipped.
+
+    Summarising cannot shrink a kept-verbatim tail dominated by a few huge tool
+    outputs, so a forced compaction clips them as well.
+    """
+    clipped: list[Any] = []
+    for item in items:
+        output = item.get("output") if _is_tool_output(item) else None
+        if isinstance(output, str) and len(output) > max_chars:
+            clipped.append({**item, "output": output[:max_chars] + _CLIPPED_MARKER})
+        else:
+            clipped.append(item)
+    return clipped
+
+
 async def maybe_compact(
     session: Session,
     *,
@@ -352,13 +371,17 @@ async def maybe_compact(
     tools_text: str = "",
     force: bool = False,
     provider: ModelProvider | None = None,
+    keep_tokens: int | None = None,
+    clip_output_chars: int | None = None,
 ) -> bool:
     """Compact ``session`` if it is near the model's context window.
 
     Returns ``True`` when the session was rewritten. ``force`` skips the size
-    check (used after a provider context-overflow error).
+    check (used after a provider context-overflow error); ``keep_tokens`` and
+    ``clip_output_chars`` let repeated forced rounds squeeze harder.
     """
     context = load_settings().context
+    keep = context.keep_tokens if keep_tokens is None else keep_tokens
     if not context.auto_compact and not force:
         return False
 
@@ -374,8 +397,10 @@ async def maybe_compact(
     if not force and used <= budget:
         return False
 
-    split = _select_split(model, items, context.keep_tokens)
+    split = _select_split(model, items, keep)
     head, recent = items[:split], items[split:]
+    if clip_output_chars is not None:
+        recent = _clip_tool_outputs(recent, clip_output_chars)
     previous = _previous_summary(head)
     input_budget = _summary_input_budget(model, previous)
     if not head or input_budget <= 0:
@@ -384,7 +409,12 @@ async def maybe_compact(
             logger.warning(
                 "skipping compaction for %s: no room to summarise within its context window", model
             )
-        return False
+        # With nothing to summarise, clipping the tail alone can still free room.
+        return (
+            not head
+            and recent != items
+            and await replace_session_items(session, recent, expected_len=len(items))
+        )
 
     serialized_head = _fit_to_tokens(model, _serialize_items(head), input_budget)
     summary = await _summarize(

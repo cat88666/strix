@@ -22,7 +22,7 @@ from openai import (
     APITimeoutError,
 )
 
-from strix.config import codex
+from strix.config import codex, load_settings
 from strix.config.models import provider_quota_pause
 from strix.core.hooks import (
     SUBAGENT_TURN_LIMITS_KEY,
@@ -76,7 +76,7 @@ _IMAGE_REJECTION = re.compile(
     r"|'[^']*image[^']*' functionality not supported",  # Vercel AI Gateway (AI SDK), unverified
     re.IGNORECASE,
 )
-_MAX_COMPACTIONS_PER_CYCLE = 2
+_MAX_COMPACTIONS_PER_CYCLE = 4
 
 
 @cache
@@ -129,8 +129,15 @@ def _agent_tools_text(agent: Any) -> str:
 
 
 async def _compact_session(
-    agent: Any, session: Session, run_config: RunConfig, *, force: bool
+    agent: Any,
+    session: Session,
+    run_config: RunConfig,
+    *,
+    force: bool,
+    squeeze: int = 0,
 ) -> bool:
+    """``squeeze`` > 0 (repeated overflow rounds) halves the kept tail per round
+    and clips oversized tool outputs, so each retry sends a smaller request."""
     model = _run_config_model(run_config)
     if session is None or model is None:
         return False
@@ -142,6 +149,8 @@ async def _compact_session(
         force=force,
         # The root agent's model has its own route, not the process-wide one.
         provider=run_config.model_provider,
+        keep_tokens=(load_settings().context.keep_tokens >> squeeze) if squeeze else None,
+        clip_output_chars=max(1_000, 16_000 >> squeeze) if squeeze else None,
     )
 
 
@@ -916,7 +925,9 @@ async def _run_cycle(  # noqa: PLR0912, PLR0915
                 and is_context_overflow(exc)
             ):
                 try:
-                    compacted = await _compact_session(agent, session, run_config, force=True)
+                    compacted = await _compact_session(
+                        agent, session, run_config, force=True, squeeze=compactions
+                    )
                 except Exception:
                     logger.exception("overflow compaction recovery failed for %s", agent_id)
                     compacted = False
@@ -940,7 +951,11 @@ async def _run_cycle(  # noqa: PLR0912, PLR0915
                     resume_epoch=epoch,
                     operator_pause=True,
                 ) from exc
-            if model_retries < _MAX_TRANSIENT_MODEL_RETRIES and _is_transient_model_error(exc):
+            if (
+                model_retries < _MAX_TRANSIENT_MODEL_RETRIES
+                and not is_context_overflow(exc)  # same request, same 400: don't replay
+                and _is_transient_model_error(exc)
+            ):
                 model_retries += 1
                 delay = _transient_model_retry_delay(model_retries)
                 logger.warning(
