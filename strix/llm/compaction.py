@@ -51,6 +51,7 @@ _OVERFLOW_EXCLUSIONS = (
 _OVERFLOW_MARKERS = (
     "context length",
     "context window",
+    "context size",
     "context_length_exceeded",
     "prompt is too long",
     "input is too long",
@@ -64,15 +65,19 @@ _OVERFLOW_MARKERS = (
 
 
 @cache
-def _overflow_error_types() -> tuple[type[BaseException], type[BaseException]]:
-    """``(ContextWindowExceededError, BadRequestError)``, imported on first use.
+def _overflow_error_types() -> tuple[type[BaseException], tuple[type[BaseException], ...]]:
+    """``(ContextWindowExceededError, (BadRequestError, ...))``, imported on first use.
+
+    The Agents SDK talks to OpenAI-compatible servers (llama.cpp, vLLM, gateways)
+    through the openai client, so its untyped ``BadRequestError`` counts too.
 
     LiteLLM costs seconds to import, and nothing needs it until a model call is
     actually made, so it stays off the launch path.
     """
+    import openai
     from litellm.exceptions import BadRequestError, ContextWindowExceededError
 
-    return ContextWindowExceededError, BadRequestError
+    return ContextWindowExceededError, (BadRequestError, openai.BadRequestError)
 
 
 def is_context_overflow(exc: BaseException) -> bool:

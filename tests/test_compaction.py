@@ -5,6 +5,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+import httpx
+import openai
 import pytest
 from litellm.exceptions import BadRequestError, ContextWindowExceededError, RateLimitError
 from openai.types.responses import ResponseOutputMessage, ResponseOutputText
@@ -95,6 +97,17 @@ def test_is_context_overflow_matches_untyped_openrouter_400() -> None:
         llm_provider="openrouter",
     )
     assert compaction.is_context_overflow(openrouter)
+
+
+def test_is_context_overflow_matches_openai_client_400_with_context_size() -> None:
+    # llama.cpp-style servers phrase it "exceeds the available context size".
+    response = httpx.Response(400, request=httpx.Request("POST", "http://x/v1/chat/completions"))
+    exc = openai.BadRequestError(
+        "request (65686 tokens) exceeds the available context size (65536 tokens)",
+        response=response,
+        body=None,
+    )
+    assert compaction.is_context_overflow(exc)
 
 
 def test_is_context_overflow_ignores_rate_limit_shaped_bad_request() -> None:
