@@ -141,22 +141,24 @@ async def preflight_model_connection(
     await asyncio.gather(*(_preflight(name, provider) for name, provider in providers.items()))
 
 
-_PREFLIGHT_RETRIES = 2
+_PREFLIGHT_RETRIES = 4
 _PREFLIGHT_RETRY_DELAY_S = 2.0
 
 
 def _is_transient_preflight_error(exc: BaseException) -> bool:
-    """Whether ``exc`` looks like a one-off gateway/network blip worth retrying.
+    """Whether ``exc`` looks like a gateway/network blip worth retrying.
 
-    A cold gateway-to-upstream hop (DNS, TLS, a brief 502/503/504) can fail
-    once and then serve fine on the next attempt; a single such blip should
-    not abort the whole scan launch. Anything else (auth, bad model, 400s)
-    fails immediately as before.
+    A cold gateway-to-upstream hop (DNS, TLS, a brief 502/503/504, a dropped
+    connection) can fail for a few seconds and then serve fine again; that
+    should not abort the whole scan launch. Anything else (auth, bad model,
+    400s) fails immediately as before.
     """
+    from openai import APIConnectionError, APITimeoutError
+
+    if isinstance(exc, APITimeoutError | APIConnectionError | ConnectionError | OSError):
+        return True
     code = getattr(exc, "status_code", None)
-    if isinstance(code, int):
-        return code in (502, 503, 504)
-    return isinstance(exc, ConnectionError | OSError)
+    return isinstance(code, int) and code in (502, 503, 504)
 
 
 async def preflight_request(
