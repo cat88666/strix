@@ -141,6 +141,24 @@ async def preflight_model_connection(
     await asyncio.gather(*(_preflight(name, provider) for name, provider in providers.items()))
 
 
+_PREFLIGHT_RETRIES = 2
+_PREFLIGHT_RETRY_DELAY_S = 2.0
+
+
+def _is_transient_preflight_error(exc: BaseException) -> bool:
+    """Whether ``exc`` looks like a one-off gateway/network blip worth retrying.
+
+    A cold gateway-to-upstream hop (DNS, TLS, a brief 502/503/504) can fail
+    once and then serve fine on the next attempt; a single such blip should
+    not abort the whole scan launch. Anything else (auth, bad model, 400s)
+    fails immediately as before.
+    """
+    code = getattr(exc, "status_code", None)
+    if isinstance(code, int):
+        return code in (502, 503, 504)
+    return isinstance(exc, ConnectionError | OSError)
+
+
 async def preflight_request(
     model: Model,
     *,
@@ -154,6 +172,8 @@ async def preflight_request(
 
     ``api_base_setting`` names the environment variable that points at this
     model's endpoint, so the timeout message sends the user to the right one.
+    A transient gateway/network error is retried a couple of times before
+    giving up, so a single blip does not abort the whole scan launch.
     """
     from agents.models.interface import ModelTracing
 
@@ -168,27 +188,43 @@ async def preflight_request(
         extra_body=extra_body,
         has_tools=False,
     )
-    try:
-        await asyncio.wait_for(
-            model.get_response(
-                system_instructions="You are a helpful assistant.",
-                input="Reply with just 'OK'.",
-                model_settings=request_settings,
-                tools=[],
-                output_schema=None,
-                handoffs=[],
-                tracing=ModelTracing.DISABLED,
-                previous_response_id=None,
-                conversation_id=None,
-                prompt=None,
-            ),
-            timeout=timeout,
-        )
-    except TimeoutError:
-        raise TimeoutError(
-            f"{model_name} did not answer within {timeout}s (LLM_PREFLIGHT_TIMEOUT). "
-            f"Check {api_base_setting} and that the endpoint is reachable."
-        ) from None
+    attempt = 0
+    while True:
+        try:
+            await asyncio.wait_for(
+                model.get_response(
+                    system_instructions="You are a helpful assistant.",
+                    input="Reply with just 'OK'.",
+                    model_settings=request_settings,
+                    tools=[],
+                    output_schema=None,
+                    handoffs=[],
+                    tracing=ModelTracing.DISABLED,
+                    previous_response_id=None,
+                    conversation_id=None,
+                    prompt=None,
+                ),
+                timeout=timeout,
+            )
+        except TimeoutError:
+            raise TimeoutError(
+                f"{model_name} did not answer within {timeout}s (LLM_PREFLIGHT_TIMEOUT). "
+                f"Check {api_base_setting} and that the endpoint is reachable."
+            ) from None
+        except Exception as exc:
+            if attempt >= _PREFLIGHT_RETRIES or not _is_transient_preflight_error(exc):
+                raise
+            attempt += 1
+            logger.warning(
+                "preflight for %s hit a transient error, retrying (%d/%d): %r",
+                model_name,
+                attempt,
+                _PREFLIGHT_RETRIES,
+                exc,
+            )
+            await asyncio.sleep(_PREFLIGHT_RETRY_DELAY_S * attempt)
+            continue
+        return
 
 
 def build_targets_info(args: argparse.Namespace) -> None:

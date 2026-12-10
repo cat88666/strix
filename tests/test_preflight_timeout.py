@@ -161,6 +161,76 @@ def test_warm_up_checks_each_model_with_its_own_body_fields(
     ]
 
 
+class _FailsThenSucceeds:
+    """Raises a 502-shaped error on its first N calls, then succeeds."""
+
+    def __init__(self, failures: int, status_code: int = 502) -> None:
+        self.failures = failures
+        self.status_code = status_code
+        self.calls = 0
+
+    async def get_response(self, **_: Any) -> str:
+        self.calls += 1
+        if self.calls <= self.failures:
+            exc = RuntimeError(f"upstream error {self.status_code}")
+            exc.status_code = self.status_code  # type: ignore[attr-defined]
+            raise exc
+        return "ok"
+
+
+def test_preflight_request_retries_a_transient_502_and_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(scan_setup, "_PREFLIGHT_RETRY_DELAY_S", 0.0)
+    model = _FailsThenSucceeds(failures=2)
+    asyncio.run(
+        preflight_request(
+            model,  # type: ignore[arg-type]
+            model_name="openai/gpt-4o",
+            extra_headers=None,
+            extra_body=None,
+            timeout=5,
+            api_base_setting="LLM_API_BASE",
+        )
+    )
+    assert model.calls == 3
+
+
+def test_preflight_request_gives_up_after_the_retry_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(scan_setup, "_PREFLIGHT_RETRY_DELAY_S", 0.0)
+    model = _FailsThenSucceeds(failures=99)
+    with pytest.raises(RuntimeError, match="upstream error 502"):
+        asyncio.run(
+            preflight_request(
+                model,  # type: ignore[arg-type]
+                model_name="openai/gpt-4o",
+                extra_headers=None,
+                extra_body=None,
+                timeout=5,
+                api_base_setting="LLM_API_BASE",
+            )
+        )
+    assert model.calls == scan_setup._PREFLIGHT_RETRIES + 1
+
+
+def test_preflight_request_does_not_retry_a_non_transient_error() -> None:
+    model = _FailsThenSucceeds(failures=99, status_code=401)
+    with pytest.raises(RuntimeError, match="upstream error 401"):
+        asyncio.run(
+            preflight_request(
+                model,  # type: ignore[arg-type]
+                model_name="openai/gpt-4o",
+                extra_headers=None,
+                extra_body=None,
+                timeout=5,
+                api_base_setting="LLM_API_BASE",
+            )
+        )
+    assert model.calls == 1
+
+
 def test_preflight_request_sends_the_extra_body() -> None:
     seen: list[Any] = []
 
